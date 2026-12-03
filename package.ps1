@@ -1,5 +1,5 @@
 ﻿$ErrorActionPreference = 'Stop'
-$version = '0.4.0-dev.1'
+$version = '0.4.0-beta.1'
 $exeName = "excel-crosshair-$version.exe"
 $exePath = Join-Path $PSScriptRoot $exeName
 $archiveFolder = Join-Path $PSScriptRoot 'dist'

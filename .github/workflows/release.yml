@@ -1,0 +1,92 @@
+name: Publish release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Validate release version
+        run: |
+          $source = Get-Content -LiteralPath StartupEnvironment.cs -Raw
+          $version = [regex]::Match($source, 'Version = "([^"]+)"').Groups[1].Value
+          if (!$version -or $env:GITHUB_REF_NAME -ne "v$version") {
+            throw 'The release tag must match the application version.'
+          }
+          "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Prepare Excel build reference
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'excel-interop.zip'
+          $folder = Join-Path $env:RUNNER_TEMP 'excel-interop'
+          Invoke-WebRequest -Uri 'https://api.nuget.org/v3-flatcontainer/microsoft.office.interop.excel/15.0.4795.1001/microsoft.office.interop.excel.15.0.4795.1001.nupkg' -OutFile $archive
+          Expand-Archive -LiteralPath $archive -DestinationPath $folder
+          $pia = @(Get-ChildItem -LiteralPath $folder -Filter Microsoft.Office.Interop.Excel.dll -Recurse |
+            Where-Object { $_.FullName -match '[\\/]lib[\\/]' })
+          if ($pia.Count -lt 1) { throw 'Excel build reference was not found.' }
+          "CROSSHAIR_EXCEL_PIA=$($pia[0].FullName)" >> $env:GITHUB_ENV
+
+      - name: Build executable
+        run: |
+          & .\build.bat
+          if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
+
+      - name: Package and verify release files
+        run: |
+          & .\package.ps1
+          $exe = "excel-crosshair-$env:RELEASE_VERSION.exe"
+          $zip = "dist/ExcelCrosshair-$env:RELEASE_VERSION-portable.zip"
+          if ([Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path -LiteralPath $exe)).ProductVersion -ne $env:RELEASE_VERSION) {
+            throw 'The executable version does not match the release.'
+          }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $zip))
+          try {
+            $files = @($archive.Entries | ForEach-Object FullName)
+            if ($files.Count -ne 2 -or $files -notcontains $exe -or $files -notcontains '使用说明.txt') {
+              throw 'The portable archive contains unexpected files.'
+            }
+          } finally { $archive.Dispose() }
+          $checksums = @($exe, $zip) | ForEach-Object {
+            $hash = Get-FileHash -LiteralPath $_ -Algorithm SHA256
+            '{0}  {1}' -f $hash.Hash.ToLowerInvariant(), [IO.Path]::GetFileName($_)
+          }
+          $checksums | Set-Content -LiteralPath dist/SHA256SUMS.txt -Encoding ascii
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $changelog = Get-Content -LiteralPath CHANGELOG.md -Raw
+          $entry = [regex]::Match($changelog, '(?ms)^## ' + [regex]::Escape($env:RELEASE_VERSION) + ' [^\r\n]+\r?\n(.*?)(?=^## |\z)')
+          if (!$entry.Success) { throw 'Release notes were not found.' }
+          $notes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $entry.Groups[1].Value.Trim() | Set-Content -LiteralPath $notes -Encoding utf8
+          $arguments = @('release', 'create', $env:GITHUB_REF_NAME,
+            "excel-crosshair-$env:RELEASE_VERSION.exe",
+            "dist/ExcelCrosshair-$env:RELEASE_VERSION-portable.zip",
+            'dist/SHA256SUMS.txt', '--verify-tag',
+            '--title', "Excel 十字光标 $env:RELEASE_VERSION", '--notes-file', $notes)
+          if ($env:RELEASE_VERSION.Contains('-')) { $arguments += '--prerelease' }
+          & gh @arguments
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub release publication failed.' }
