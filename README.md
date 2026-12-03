@@ -2,11 +2,11 @@
 
 为 **Windows 桌面版 Microsoft Excel** 提供行列交叉高亮，帮助阅读宽表、定位数据。采用独立窗口绘制高亮，不修改单元格内容、填充色或条件格式。
 
-当前版本：**0.4.0-beta.1**（公开测试版）。
+当前版本：**0.4.0**（正式发布版）。
 
 ## 下载
 
-在 [GitHub Releases](https://github.com/wottyup/excel-crosshair/releases) 下载 `ExcelCrosshair-0.4.0-beta.1-portable.zip`，解压后运行其中的 EXE，无需安装。
+在 [GitHub Releases](https://github.com/wottyup/excel-crosshair/releases/latest) 下载 `ExcelCrosshair-0.4.0-portable.zip`，解压后运行其中的 EXE，无需安装。
 
 同时提供独立 EXE 和 `SHA256SUMS.txt` 校验文件。GitHub 自动生成的 Source code 压缩包仅包含源码。
 
@@ -37,7 +37,7 @@
 git clone https://github.com/wottyup/excel-crosshair.git
 cd excel-crosshair
 build.bat
-excel-crosshair-0.4.0-beta.1.exe
+excel-crosshair-0.4.0.exe
 ```
 
 如果脚本找不到 Excel PIA，可指定本机程序集路径后重试：
@@ -89,6 +89,6 @@ build.bat test
 
 ## 当前状态
 
-当前为公开测试版。复杂合并格、冻结或拆分窗格、跨显示器 DPI，以及不同 Excel 版本、鼠标和触控板操作仍可能存在差异。自动化对齐检查不等同于所有实际操作场景的流畅度保证。
+复杂合并格、冻结或拆分窗格、跨显示器 DPI，以及不同 Excel 版本、鼠标和触控板操作仍可能存在差异。自动化对齐检查不等同于所有实际操作场景的流畅度保证。
 
 反馈问题时，建议附上程序版本、Excel 版本、缩放比例、操作方式及可复现步骤。提交日志或截图前请移除个人信息和业务数据。

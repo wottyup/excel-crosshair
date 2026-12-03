@@ -16,7 +16,7 @@ if not exist "%CROSSHAIR_EXCEL_PIA%" (
   echo ERROR: Set CROSSHAIR_EXCEL_PIA to the installed Microsoft.Office.Interop.Excel.dll path.
   exit /b 1
 )
-set "OUTPUT=%~dp0excel-crosshair-0.4.0-beta.1.exe"
+set "OUTPUT=%~dp0excel-crosshair-0.4.0.exe"
 set "TARGET=winexe"
 set "EXTRA="
 set "SOURCES="

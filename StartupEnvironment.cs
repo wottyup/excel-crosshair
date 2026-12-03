@@ -7,7 +7,7 @@ namespace ExcelCrosshair
 {
     internal static class BuildInfo
     {
-        internal const string Version = "0.4.0-beta.1";
+        internal const string Version = "0.4.0";
     }
 
     internal static class ProcessIntegrity
