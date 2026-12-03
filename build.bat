@@ -16,10 +16,22 @@ if not exist "%CROSSHAIR_EXCEL_PIA%" (
   echo ERROR: Set CROSSHAIR_EXCEL_PIA to the installed Microsoft.Office.Interop.Excel.dll path.
   exit /b 1
 )
-set "OUTPUT=%~dp0excel-crosshair-0.4.0.exe"
+set "OUTPUT=%~dp0excel-crosshair-0.4.1.exe"
 set "TARGET=winexe"
 set "EXTRA="
 set "SOURCES="
+if /i "%~1"=="startup-unit" (
+  set "TARGET=exe"
+  set "OUTPUT=%TEMP%\excel-crosshair-startup-unit-%RANDOM%-%RANDOM%.exe"
+  set "EXTRA=/main:ExcelCrosshair.SmokeTests"
+  set SOURCES="%~dp0tests\SmokeTests.cs" "%~dp0tests\GuiTests.cs" "%~dp0tests\WindowFollowTests.cs" "%~dp0tests\DragRenderTests.cs" "%~dp0tests\PerformanceTests.cs" "%~dp0tests\ExcelDiagnostics.cs" "%~dp0tests\StartupTests.cs" "%~dp0tests\NativeSelectionTests.cs" "%~dp0tests\ReleaseGeometryTests.cs" "%~dp0tests\ScrollContinuityTests.cs"
+)
+if /i "%~1"=="program-first" (
+  set "TARGET=exe"
+  set "OUTPUT=%TEMP%\excel-crosshair-program-first-%RANDOM%-%RANDOM%.exe"
+  set "EXTRA=/main:ExcelCrosshair.SmokeTests"
+  set SOURCES="%~dp0tests\SmokeTests.cs" "%~dp0tests\GuiTests.cs" "%~dp0tests\WindowFollowTests.cs" "%~dp0tests\DragRenderTests.cs" "%~dp0tests\PerformanceTests.cs" "%~dp0tests\ExcelDiagnostics.cs" "%~dp0tests\StartupTests.cs" "%~dp0tests\NativeSelectionTests.cs" "%~dp0tests\ReleaseGeometryTests.cs" "%~dp0tests\ScrollContinuityTests.cs"
+)
 if /i "%~1"=="test" (
   set "TARGET=exe"
   set "OUTPUT=%TEMP%\excel-crosshair-smoke-%RANDOM%-%RANDOM%.exe"
@@ -140,13 +152,15 @@ if /i "%~1"=="edges" (
   set "EXTRA=/main:ExcelCrosshair.SmokeTests"
   set SOURCES="%~dp0tests\SmokeTests.cs" "%~dp0tests\GuiTests.cs" "%~dp0tests\WindowFollowTests.cs" "%~dp0tests\DragRenderTests.cs" "%~dp0tests\PerformanceTests.cs" "%~dp0tests\ExcelDiagnostics.cs" "%~dp0tests\StartupTests.cs" "%~dp0tests\NativeSelectionTests.cs" "%~dp0tests\ReleaseGeometryTests.cs" "%~dp0tests\ScrollContinuityTests.cs"
 )
-if /i "%TARGET%"=="exe" set SOURCES=%SOURCES% "%~dp0tests\FocusFeatureTests.cs" "%~dp0tests\FocusOptionsTests.cs" "%~dp0tests\MultiWorkbookTests.cs" "%~dp0tests\ViewportEdgeTests.cs" "%~dp0tests\ColdScrollTests.cs" "%~dp0tests\LiveScrollTrace.cs" "%~dp0tests\InteractionLoadTests.cs"
+if /i "%TARGET%"=="exe" set SOURCES=%SOURCES% "%~dp0tests\FocusFeatureTests.cs" "%~dp0tests\FocusOptionsTests.cs" "%~dp0tests\MultiWorkbookTests.cs" "%~dp0tests\ViewportEdgeTests.cs" "%~dp0tests\ColdScrollTests.cs" "%~dp0tests\LiveScrollTrace.cs" "%~dp0tests\InteractionLoadTests.cs" "%~dp0tests\StartupRecoveryTests.cs"
 if exist "%OUTPUT%" (
   echo ERROR: Output already exists. Preserve it and increment the version before another build.
   exit /b 1
 )
 "%CSC%" /nologo /codepage:65001 /target:%TARGET% /out:"%OUTPUT%" /win32icon:"%~dp0assets\crosshair.ico" %EXTRA% /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Runtime.Serialization.dll /r:System.Xml.dll /link:"%CROSSHAIR_EXCEL_PIA%" "%~dp0CrosshairDriver.cs" "%~dp0DragPreview.cs" "%~dp0Appearance.cs" "%~dp0SettingsWindow.cs" "%~dp0AboutWindow.cs" "%~dp0GuiContext.cs" "%~dp0OverlayPresenter.cs" "%~dp0ExcelReadScheduler.cs" "%~dp0StartupEnvironment.cs" "%~dp0NativeSelection.cs" "%~dp0FocusOptionsWindow.cs" "%~dp0WorkbookManager.cs" %SOURCES%
 if errorlevel 1 exit /b 1
+if /i "%~1"=="startup-unit" goto runStartupUnit
+if /i "%~1"=="program-first" goto runProgramFirst
 if /i "%~1"=="test" goto runTests
 if /i "%~1"=="profile" goto runProfile
 if /i "%~1"=="load" goto runLoad
@@ -173,6 +187,12 @@ echo OK: %OUTPUT%
 exit /b 0
 :runTests
 "%OUTPUT%"
+goto finishCheck
+:runProgramFirst
+"%OUTPUT%" --program-first "%~2"
+goto finishCheck
+:runStartupUnit
+"%OUTPUT%" --startup-recovery
 goto finishCheck
 :runProfile
 "%OUTPUT%" --profile

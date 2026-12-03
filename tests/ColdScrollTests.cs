@@ -165,7 +165,9 @@ namespace ExcelCrosshair
                 feed.Set(new Point(2, 1));
                 Stopwatch response = Stopwatch.StartNew(); presenter.NotifyViewportChanged();
                 Frame expected = geometry.Project(basis, new Point(2, 1), basis.Bounds);
-                Check(Wait(delegate { return NativeSelectionTests.Matches(presenter.Handle, expected); }) && response.ElapsedMilliseconds < 80,
+                bool woke = Wait(delegate { return NativeSelectionTests.Matches(presenter.Handle, expected); });
+                Console.WriteLine("[NativeWake] aligned=" + woke + "; responseMs=" + response.ElapsedMilliseconds);
+                Check(woke && response.ElapsedMilliseconds < 80,
                     "a wheel notification wakes idle native tracking immediately without waiting for its idle timer");
                 Check(Wait(delegate { return presenter.NativeViewportCurrent; }), "a verified current native viewport can defer redundant COM work");
                 feed.Set(new Point(2, 10)); presenter.NotifyViewportChanged();
@@ -212,8 +214,11 @@ namespace ExcelCrosshair
                     "horizontal modifier input never triggers the zoom-disable latch or hides the cross");
                 Interlocked.Exchange(ref modifiers, 1);
                 long nativeFrames = presenter.NativeScrollFrameCount;
-                feed.Set(new Point(2, 1)); input.ObserveWheel(0x20A, true, false); Thread.Sleep(50);
-                Check(zoom == 1 && presenter.NativeScrollFrameCount == nativeFrames && presenter.ScrollProjectionNeeded,
+                // The low-level wheel notification precedes Excel changing its
+                // viewport. Publish the fake origin after that invalidation too.
+                input.ObserveWheel(0x20A, true, false); feed.Set(new Point(2, 1));
+                Check(Wait(delegate { return presenter.ScrollProjectionNeeded; })
+                    && zoom == 1 && presenter.NativeScrollFrameCount == nativeFrames,
                     "a real Ctrl-only zoom invalidates native projection until fresh scale geometry arrives");
                 Interlocked.Exchange(ref modifiers, 0);
                 Frame confirmed = geometry.Project(basis, new Point(2, 1), basis.Bounds); confirmed.ViewportRevision = presenter.ViewportRevision;

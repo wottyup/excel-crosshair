@@ -14,8 +14,8 @@ using System.Text.RegularExpressions;
 using System.Windows.Forms;
 using Excel = Microsoft.Office.Interop.Excel;
 
-[assembly: AssemblyVersion("0.4.0.0")]
-[assembly: AssemblyFileVersion("0.4.0.0")]
+[assembly: AssemblyVersion("0.4.1.0")]
+[assembly: AssemblyFileVersion("0.4.1.0")]
 [assembly: AssemblyInformationalVersion(ExcelCrosshair.BuildInfo.Version)]
 
 namespace ExcelCrosshair
@@ -73,6 +73,9 @@ namespace ExcelCrosshair
         public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
         [DllImport("user32.dll")]
         public static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
+        [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", SetLastError = true)]
+        private static extern IntPtr SendProbe(IntPtr window, uint message, IntPtr wparam, IntPtr lparam,
+            uint flags, uint timeout, out IntPtr result);
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool RegisterHotKey(IntPtr hwnd, int id, uint modifiers, uint key);
         [DllImport("user32.dll")]
@@ -169,11 +172,26 @@ namespace ExcelCrosshair
         }
         public static Rectangle ClientBounds(IntPtr hwnd)
         {
+            Rectangle bounds;
+            if (!TryClientBounds(hwnd, out bounds))
+                throw new InvalidOperationException("无法读取 Excel 网格位置。");
+            return bounds;
+        }
+        internal static bool TryClientBounds(IntPtr hwnd, out Rectangle bounds)
+        {
+            bounds = Rectangle.Empty;
             Rect rect;
             Point origin = new Point();
-            if (!GetClientRect(hwnd, out rect) || !ClientToScreen(hwnd, ref origin))
-                throw new InvalidOperationException("无法读取 Excel 网格位置。");
-            return new Rectangle(origin.X, origin.Y, rect.Right - rect.Left, rect.Bottom - rect.Top);
+            if (hwnd == IntPtr.Zero || !GetClientRect(hwnd, out rect) || !ClientToScreen(hwnd, ref origin)) return false;
+            bounds = new Rectangle(origin.X, origin.Y, rect.Right - rect.Left, rect.Bottom - rect.Top);
+            return true;
+        }
+        internal static bool WindowResponsive(IntPtr hwnd)
+        {
+            IntPtr result;
+            // A bounded WM_NULL probe does not invoke Excel automation or pump
+            // our STA callbacks while the new worksheet is still being built.
+            return hwnd != IntPtr.Zero && SendProbe(hwnd, 0, IntPtr.Zero, IntPtr.Zero, 3, 15, out result) != IntPtr.Zero;
         }
         internal static Rectangle WorksheetBounds(IntPtr grid)
         {
@@ -1534,6 +1552,7 @@ namespace ExcelCrosshair
         private readonly MouseMonitor _mouse;
         private readonly ExcelReadScheduler _reads = new ExcelReadScheduler();
         private readonly ExcelHostLoad _hostLoad = new ExcelHostLoad();
+        private readonly WorksheetStartupGate _startupGate = new WorksheetStartupGate();
         private readonly Func<IntPtr, ExcelConnection> _connect;
         private readonly Func<IntPtr, DateTime, bool> _isBusy;
         private readonly string _startupIssue;
@@ -1812,7 +1831,8 @@ namespace ExcelCrosshair
                     Interlocked.Exchange(ref _viewportDirty, 1);
                 }
                 bool reconnect = _connection == null || _connection.Root != root || !Native.IsWindowVisible(_connection.Grid);
-                if (reconnect && Native.FindGrid(root) == IntPtr.Zero)
+                IntPtr startupGrid = reconnect ? Native.FindGrid(root) : IntPtr.Zero;
+                if (reconnect && startupGrid == IntPtr.Zero)
                 {
                     // Loading a large workbook can expose XLMAIN before its
                     // worksheet exists. This is a native readiness check, not a
@@ -1820,6 +1840,17 @@ namespace ExcelCrosshair
                     _overlay.Hide(); _lastKey = null;
                     Status("正在等待 Excel 工作表就绪。");
                     return;
+                }
+                if (reconnect && ConnectionCount == 0)
+                {
+                    Rectangle startupBounds;
+                    bool hasBounds = Native.TryClientBounds(startupGrid, out startupBounds);
+                    if (!_startupGate.Observe(startupGrid, startupBounds,
+                        hasBounds && Native.WindowResponsive(startupGrid), DateTime.UtcNow))
+                    {
+                        Status("正在等待 Excel 完成工作表初始化。");
+                        return;
+                    }
                 }
                 if (reconnect) _reads.Request();
                 if (_overlay.ScrollProjectionNeeded) _reads.RequestProjection();

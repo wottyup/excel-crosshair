@@ -5,6 +5,7 @@ using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
+using System.IO;
 using Excel = Microsoft.Office.Interop.Excel;
 
 namespace ExcelCrosshair
@@ -89,6 +90,34 @@ namespace ExcelCrosshair
                 Check(Native.GetWindowRect(view.Root, out placed) && placed.Right < 0,
                     "the isolated workbook remains entirely outside the visible desktop");
                 return view;
+            }
+
+            internal View OpenReadOnly(string path)
+            {
+                View view = new View(); _views.Add(view);
+                IntPtr initial = new IntPtr(App.Hwnd);
+                Native.SetWindowPos(initial, IntPtr.Zero, -20000, 0, 900, 650, 0x4 | 0x10 | 0x200);
+                App.Visible = true;
+                view.Book = _books.Open(path, UpdateLinks: 0, ReadOnly: true,
+                    IgnoreReadOnlyRecommended: true, AddToMru: false);
+                Check(view.Book.ReadOnly, "the large-workbook startup test opens the supplied file read-only");
+                view.Sheets = view.Book.Worksheets; view.Sheet = (Excel.Worksheet)view.Sheets[1];
+                view.Windows = view.Book.Windows; view.Window = view.Windows[1];
+                view.Root = new IntPtr(view.Window.Hwnd);
+                Native.SetWindowPos(view.Root, IntPtr.Zero, -20000, 0, 900, 650, 0x4 | 0x10 | 0x200);
+                return view;
+            }
+
+            internal void AbortTimedOutTest()
+            {
+                if (!_owned || ProcessId == 0 || _protected.Contains(ProcessId)) return;
+                try
+                {
+                    using (Process process = Process.GetProcessById((int)ProcessId))
+                        if (process.ProcessName == "EXCEL" && process.StartTime.ToUniversalTime() == _created)
+                            process.Kill();
+                }
+                catch (ArgumentException) { }
             }
 
             public void Dispose()
@@ -368,6 +397,109 @@ namespace ExcelCrosshair
                 Check(recovery.TryReadViewport(missing, out location) == null,
                     "an actually missing single-pane calibration requests a full read instead of propagating null geometry");
             }
+        }
+
+        internal static int RunProgramFirst(string workbookPath)
+        {
+            if (!File.Exists(workbookPath)) throw new FileNotFoundException("The read-only test workbook was not found.", workbookPath);
+            FileInfo original = new FileInfo(workbookPath);
+            long originalLength = original.Length; DateTime originalWrite = original.LastWriteTimeUtc;
+            HashSet<uint> existing = new HashSet<uint>();
+            foreach (Process process in Process.GetProcessesByName("EXCEL"))
+                using (process) existing.Add((uint)process.Id);
+            OwnedExcel owned = null; View view = null; Exception failure = null;
+            int ownedPid = 0, timedOut = 0;
+            long loadMs = 0;
+            using (ManualResetEvent loaded = new ManualResetEvent(false))
+            using (ManualResetEvent finish = new ManualResetEvent(false))
+            using (ManualResetEvent done = new ManualResetEvent(false))
+            using (ApplicationContext loop = new ApplicationContext())
+            {
+                List<IntPtr> roots = new List<IntPtr>();
+                using (WorkbookManager manager = new WorkbookManager(false, delegate
+                {
+                    Dictionary<IntPtr, uint> result = new Dictionary<IntPtr, uint>();
+                    uint permitted = (uint)Interlocked.CompareExchange(ref ownedPid, 0, 0);
+                    if (permitted != 0) Native.EnumWindows(delegate(IntPtr window, IntPtr unused)
+                    {
+                        uint pid;
+                        if (Native.GetWindowThreadProcessId(window, out pid) != 0 && pid == permitted
+                            && Native.ClassName(window) == "XLMAIN" && Native.IsWindowVisible(window)) result[window] = pid;
+                        return true;
+                    }, IntPtr.Zero);
+                    roots = new List<IntPtr>(result.Keys); return result;
+                }))
+                {
+                    Thread loader = new Thread(delegate()
+                    {
+                        try
+                        {
+                            owned = new OwnedExcel(existing);
+                            Interlocked.Exchange(ref ownedPid, (int)owned.ProcessId);
+                            Stopwatch opening = Stopwatch.StartNew();
+                            view = owned.OpenReadOnly(workbookPath);
+                            loadMs = opening.ElapsedMilliseconds;
+                        }
+                        catch (Exception error) { failure = error; }
+                        finally { loaded.Set(); }
+                        finish.WaitOne();
+                        try { if (owned != null) owned.Dispose(); }
+                        catch (Exception error) { failure = failure ?? error; }
+                    }) { IsBackground = true, Name = "Owned read-only workbook loader" };
+                    loader.SetApartmentState(ApartmentState.STA);
+                    Thread watchdog = new Thread(delegate()
+                    {
+                        if (done.WaitOne(120000)) return;
+                        Interlocked.Exchange(ref timedOut, 1);
+                        if (owned != null) owned.AbortTimedOutTest();
+                    }) { IsBackground = true, Name = "Owned startup test timeout" };
+                    Stopwatch total = Stopwatch.StartNew();
+                    long previousTick = 0, maximumGap = 0, visibleSince = -1;
+                    bool visible = false;
+                    using (System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 50 })
+                    {
+                        timer.Tick += delegate
+                        {
+                            long elapsed = total.ElapsedMilliseconds;
+                            maximumGap = Math.Max(maximumGap, elapsed - previousTick); previousTick = elapsed;
+                            if (Interlocked.CompareExchange(ref timedOut, 0, 0) != 0 || (loaded.WaitOne(0) && failure != null))
+                            { timer.Stop(); loop.ExitThread(); return; }
+                            if (!loaded.WaitOne(0)) return;
+                            foreach (IntPtr root in roots)
+                            {
+                                CrosshairContext engine = manager.EngineFor(root);
+                                if (engine != null && engine.OverlayVisible && engine.LastFrame != null) visible = true;
+                            }
+                            if (visible && visibleSince < 0) visibleSince = elapsed;
+                            if ((visibleSince >= 0 && elapsed - visibleSince >= 2000) || elapsed > 110000)
+                            { timer.Stop(); loop.ExitThread(); }
+                        };
+                        try
+                        {
+                            Check(manager.SessionCount == 0, "the crosshair manager is running before the test Excel process exists");
+                            timer.Start(); watchdog.Start(); loader.Start(); Application.Run(loop);
+                            if (failure != null) throw failure;
+                            Check(Interlocked.CompareExchange(ref timedOut, 0, 0) == 0 && visible,
+                                "starting the crosshair before opening the real large workbook connects and renders without exiting");
+                            Console.WriteLine("[ProgramFirst] bytes=" + originalLength + "; loadMs=" + loadMs
+                                + "; maxGuiGapMs=" + maximumGap + "; ownedPid=" + ownedPid + "; protectedExisting=" + existing.Count);
+                            Check(maximumGap < 1000, "initial workbook loading does not block the crosshair GUI for a second");
+                        }
+                        finally
+                        {
+                            timer.Stop(); manager.Dispose(); finish.Set();
+                            if (!loader.Join(15000) && owned != null) owned.AbortTimedOutTest();
+                            if (!loader.Join(3000)) throw new Exception("The owned workbook loader did not terminate.");
+                            done.Set(); watchdog.Join(1000);
+                        }
+                    }
+                }
+            }
+            Check(owned != null && owned.CleanupSucceeded, "only the startup test's owned Excel process was closed");
+            original.Refresh();
+            Check(original.Length == originalLength && original.LastWriteTimeUtc == originalWrite,
+                "the supplied workbook remains unchanged after the read-only startup test");
+            return 0;
         }
 
         internal static int Run()

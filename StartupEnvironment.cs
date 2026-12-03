@@ -1,13 +1,32 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Drawing;
 using System.Runtime.InteropServices;
 
 namespace ExcelCrosshair
 {
     internal static class BuildInfo
     {
-        internal const string Version = "0.4.0";
+        internal const string Version = "0.4.1";
+    }
+
+    internal sealed class WorksheetStartupGate
+    {
+        private IntPtr _grid;
+        private Size _size;
+        private DateTime _stableSince;
+        internal bool Observe(IntPtr grid, Rectangle bounds, bool responsive, DateTime now)
+        {
+            if (grid == IntPtr.Zero || bounds.Width <= 0 || bounds.Height <= 0 || !responsive)
+            { _grid = IntPtr.Zero; return false; }
+            if (grid != _grid || bounds.Size != _size)
+            {
+                _grid = grid; _size = bounds.Size; _stableSince = now;
+                return false;
+            }
+            return (now - _stableSince).TotalMilliseconds >= 250;
+        }
     }
 
     internal static class ProcessIntegrity

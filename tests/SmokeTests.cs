@@ -291,6 +291,16 @@ namespace ExcelCrosshair
             Native.EnableDpiAwareness();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            if (args.Length == 2 && args[0] == "--program-first")
+            {
+                try { return MultiWorkbookTests.RunProgramFirst(args[1]); }
+                catch (Exception error) { Console.Error.WriteLine(error); return 1; }
+            }
+            if (args.Length == 1 && args[0] == "--startup-recovery")
+            {
+                try { StartupRecoveryTests.Run(); ColdScrollTests.Run(); return 0; }
+                catch (Exception error) { Console.Error.WriteLine(error); return 1; }
+            }
             if (args.Length == 1 && args[0] == "--scroll-snapshot") return Program.Diagnose();
             if (args.Length == 1 && args[0] == "--scroll-trace") return LiveScrollTrace.Run();
             if (args.Length == 1 && args[0] == "--scroll-bars") return LiveScrollTrace.SnapshotScrollBars();
@@ -435,6 +445,7 @@ namespace ExcelCrosshair
                 ViewportEdgeTests.RunNative();
                 ColdScrollTests.Run();
                 PerformanceTests.Run();
+                StartupRecoveryTests.Run();
                 NativeSelectionTests.Run();
                 WindowFollowTests.Run();
                 DragRenderTests.Run();

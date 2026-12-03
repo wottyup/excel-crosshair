@@ -228,6 +228,23 @@ namespace ExcelCrosshair
         private readonly Action _viewportChanged;
         private readonly Action _zoomChanged;
         private readonly Thread _thread;
+        private readonly Thread _observer;
+        private readonly AutoResetEvent _inputReady = new AutoResetEvent(false);
+        private readonly object _inputGate = new object();
+        private readonly List<InputPacket> _inputs = new List<InputPacket>();
+        private readonly Func<Native.Point, IntPtr> _hitTest;
+        private volatile bool _stopping;
+        private volatile bool _capturing;
+        private int _disposed;
+        private DateTime _nextObservationLog;
+        private struct InputPacket
+        {
+            internal int Kind;
+            internal Native.Point Position;
+            internal bool Control, Shift, Alt;
+            internal IntPtr Root, Grid;
+            internal long Started;
+        }
         private readonly ManualResetEvent _ready = new ManualResetEvent(false);
         private readonly MouseNative.HookProc _callback;
         private IntPtr _hook;
@@ -235,9 +252,13 @@ namespace ExcelCrosshair
         public bool Available { get { return _hook != IntPtr.Zero; } }
         public MouseState Snapshot { get { lock (_gate) return _state; } }
 
-        public MouseMonitor(Action changed, Action viewportChanged = null, Action zoomChanged = null)
+        public MouseMonitor(Action changed, Action viewportChanged = null, Action zoomChanged = null,
+            Func<Native.Point, IntPtr> hitTest = null)
         {
             _changed = changed; _viewportChanged = viewportChanged; _zoomChanged = zoomChanged; _callback = OnMouse;
+            _hitTest = hitTest ?? delegate(Native.Point point) { return MouseNative.WindowFromPoint(point); };
+            _observer = new Thread(ObserveInputs) { IsBackground = true, Name = "Excel input observation" };
+            _observer.Start();
             _thread = new Thread(Run) { IsBackground = true, Name = "Excel drag input" };
             _thread.SetApartmentState(ApartmentState.STA);
             _thread.Start();
@@ -248,18 +269,22 @@ namespace ExcelCrosshair
         {
             Target current = _target;
             if (current != null && current.Root == root && current.Grid == grid && current.Bounds == bounds && current.Overlay == overlay) return;
-            if (current == null || current.Root != root || current.Grid != grid)
+            lock (_gate)
             {
-                lock (_gate) { if (_state.Down) _state.Revision++; _state.Down = false; }
-                _tracking = false;
+                if (current == null || current.Root != root || current.Grid != grid)
+                {
+                    if (_state.Down) _state.Revision++;
+                    _state.Down = false; _tracking = false; _capturing = false;
+                }
+                _target = new Target { Root = root, Grid = grid, Bounds = bounds, Overlay = overlay };
             }
-            _target = new Target { Root = root, Grid = grid, Bounds = bounds, Overlay = overlay };
         }
 
         public void Release()
         {
             lock (_gate) { if (_state.Down) _state.Revision++; _state.Down = false; }
             _tracking = false;
+            _capturing = false;
         }
 
         private void Run()
@@ -292,75 +317,141 @@ namespace ExcelCrosshair
             try
             {
                 int kind = message.ToInt32();
-                if (code >= 0 && (kind == 0x020A || kind == 0x020E || kind == 0x0201 || (_tracking && (kind == 0x0200 || kind == 0x0202 || kind == 0x0204))))
+                if (code >= 0 && (kind == 0x020A || kind == 0x020E || kind == 0x0201
+                    || ((_capturing || _tracking) && kind == 0x0200) || kind == 0x0202 || kind == 0x0204))
                 {
                     MouseNative.MouseInfo info = (MouseNative.MouseInfo)Marshal.PtrToStructure(data, typeof(MouseNative.MouseInfo));
-                    Point point = new Point(info.Position.X, info.Position.Y);
-                    if (kind == 0x020A || kind == 0x020E)
+                    bool modifiers = kind == 0x0201 || kind == 0x020A || kind == 0x020E;
+                    QueueInput(kind, info.Position, modifiers && MouseNative.GetAsyncKeyState(0x11) < 0,
+                        modifiers && MouseNative.GetAsyncKeyState(0x10) < 0, modifiers && MouseNative.GetAsyncKeyState(0x12) < 0);
+                }
+            }
+            catch { }
+            return MouseNative.CallNextHookEx(_hook, code, message, data);
+        }
+        internal void QueueInput(int kind, Native.Point position, bool control = false, bool shift = false, bool alt = false)
+        {
+            Target target = _target;
+            if (_stopping || target == null) return;
+            if (kind == 0x0201)
+            {
+                if (!target.Bounds.Contains(position.X, position.Y)) return;
+                _capturing = true;
+            }
+            else if (kind == 0x0200 && !_capturing && !_tracking) return;
+            else if ((kind == 0x020A || kind == 0x020E) && !target.Bounds.Contains(position.X, position.Y)) return;
+            InputPacket packet = new InputPacket { Kind = kind, Position = position, Control = control, Shift = shift, Alt = alt,
+                Root = target.Root, Grid = target.Grid, Started = Stopwatch.GetTimestamp() };
+            lock (_inputGate)
+            {
+                if (_stopping) return;
+                int last = _inputs.Count - 1;
+                // Keep button edges ordered, but never replay a backlog of old
+                // mouse positions or equivalent wheel notifications.
+                if (last >= 0 && (kind == 0x0200 || kind == 0x020A || kind == 0x020E)
+                    && _inputs[last].Kind == kind && _inputs[last].Control == control
+                    && _inputs[last].Shift == shift && _inputs[last].Alt == alt)
+                    _inputs[last] = packet;
+                else
+                {
+                    if (_inputs.Count >= 64) _inputs.RemoveAt(0);
+                    _inputs.Add(packet);
+                }
+                _inputReady.Set();
+                if (kind == 0x0202 || kind == 0x0204) _capturing = false;
+            }
+        }
+        private void ObserveInputs()
+        {
+            while (!_stopping)
+            {
+                _inputReady.WaitOne();
+                while (!_stopping)
+                {
+                    InputPacket packet;
+                    lock (_inputGate)
                     {
-                        Target target = _target;
-                        if (target != null && Native.ClientBounds(target.Grid).Contains(point) && (_viewportChanged != null || _zoomChanged != null))
-                        {
-                            IntPtr hit = MouseNative.WindowFromPoint(info.Position);
-                            if (Native.GetAncestor(hit, 2) == target.Root || hit == target.Overlay || Native.GetWindow(hit, 4) == target.Overlay)
-                                ObserveWheel(kind, MouseNative.GetAsyncKeyState(0x11) < 0, MouseNative.GetAsyncKeyState(0x10) < 0);
-                        }
+                        if (_inputs.Count == 0) break;
+                        packet = _inputs[0]; _inputs.RemoveAt(0);
                     }
-                    else if (kind == 0x0201)
+                    try { ObserveInput(packet); }
+                    catch (Exception error)
                     {
-                        Target target = _target;
-                        if (target != null && Native.ClientBounds(target.Grid).Contains(point))
+                        Release();
+                        if (DateTime.UtcNow >= _nextObservationLog)
                         {
-                            IntPtr hit = MouseNative.WindowFromPoint(info.Position);
-                            if (Native.GetAncestor(hit, 2) == target.Root || hit == target.Overlay || Native.GetWindow(hit, 4) == target.Overlay)
-                            {
-                                if (!IsWorksheetSelectionHit(target.Grid, target.Overlay, hit, point))
-                                {
-                                    bool ended = false;
-                                    lock (_gate)
-                                    {
-                                        if (_state.Down) { _state.Down = false; _state.Revision++; ended = true; }
-                                    }
-                                    _tracking = false;
-                                    if (ended) _changed();
-                                    if (_viewportChanged != null) _viewportChanged();
-                                }
-                                else
-                                {
-                                lock (_gate)
-                                {
-                                    _state = new MouseState { Sequence = _state.Sequence + 1, Revision = _state.Revision + 1, Down = true,
-                                        Start = point, Current = point, Root = target.Root, Started = Stopwatch.GetTimestamp(),
-                                        GridHit = true,
-                                        Modified = MouseNative.GetAsyncKeyState(0x10) < 0 || MouseNative.GetAsyncKeyState(0x11) < 0
-                                            || MouseNative.GetAsyncKeyState(0x12) < 0 };
-                                }
-                                _tracking = true; _changed();
-                                }
-                            }
+                            _nextObservationLog = DateTime.UtcNow.AddSeconds(5);
+                            Log.Record("[Input] Window observation deferred: " + error.Message);
                         }
-                    }
-                    else
-                    {
-                        lock (_gate)
-                        {
-                            _state.Current = point;
-                            if (kind != 0x0200) { _state.Down = false; _state.Revision++; }
-                        }
-                        if (kind != 0x0200) _tracking = false;
-                        _changed();
                     }
                 }
             }
-            catch { } // Never let observation interrupt or consume the user's input.
-            return MouseNative.CallNextHookEx(_hook, code, message, data);
+        }
+        private void ObserveInput(InputPacket packet)
+        {
+            Target target = _target;
+            if (target == null || target.Root != packet.Root || target.Grid != packet.Grid) return;
+            int kind = packet.Kind;
+            if ((kind == 0x0200 || kind == 0x0202 || kind == 0x0204) && !_tracking) return;
+            Native.Point position = packet.Position;
+            Point point = new Point(position.X, position.Y);
+            if (kind == 0x020A || kind == 0x020E || kind == 0x0201)
+            {
+                if (!Native.ClientBounds(target.Grid).Contains(point)) return;
+                IntPtr hit = _hitTest(position);
+                Target current = _target;
+                if (_stopping || current == null || current.Root != target.Root || current.Grid != target.Grid) return;
+                bool ownWindow = Native.GetAncestor(hit, 2) == target.Root;
+                bool ownOverlay = target.Overlay != IntPtr.Zero
+                    && (hit == target.Overlay || Native.GetWindow(hit, 4) == target.Overlay);
+                if (!ownWindow && !ownOverlay) return;
+                if (kind != 0x0201)
+                {
+                    ObserveWheel(kind, packet.Control, packet.Shift);
+                    return;
+                }
+                if (!IsWorksheetSelectionHit(target.Grid, target.Overlay, hit, point))
+                {
+                    bool ended = false;
+                    lock (_gate)
+                    {
+                        if (_state.Down) { _state.Down = false; _state.Revision++; ended = true; }
+                    }
+                    _tracking = false;
+                    if (ended) _changed();
+                    if (_viewportChanged != null) _viewportChanged();
+                    return;
+                }
+                lock (_gate)
+                {
+                    current = _target;
+                    if (_stopping || current == null || current.Root != target.Root || current.Grid != target.Grid) return;
+                    _state = new MouseState { Sequence = _state.Sequence + 1, Revision = _state.Revision + 1, Down = true,
+                        Start = point, Current = point, Root = target.Root, Started = packet.Started,
+                        GridHit = true, Modified = packet.Control || packet.Shift || packet.Alt };
+                    _tracking = true;
+                }
+                _changed();
+                return;
+            }
+            lock (_gate)
+            {
+                _state.Current = point;
+                if (kind != 0x0200) { _state.Down = false; _state.Revision++; }
+            }
+            if (kind != 0x0200) _tracking = false;
+            _changed();
         }
 
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            _stopping = true;
+            lock (_inputGate) { _inputs.Clear(); _inputReady.Set(); }
             _target = null;
             if (_threadId != 0) MouseNative.PostThreadMessage(_threadId, 0x0012, IntPtr.Zero, IntPtr.Zero);
             if (_thread.Join(1500)) _ready.Dispose();
+            if (_observer.Join(1500)) _inputReady.Dispose();
         }
     }
 }

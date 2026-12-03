@@ -50,6 +50,10 @@ namespace ExcelCrosshair
 
         private readonly object _gate = new object();
         private readonly Queue<Work> _pending = new Queue<Work>();
+        private readonly object _eventGate = new object();
+        private readonly HashSet<IntPtr> _edgeEvents = new HashSet<IntPtr>();
+        private readonly HashSet<IntPtr> _scrollEvents = new HashSet<IntPtr>();
+        private bool _caretEvent, _processingEvents;
         private readonly ManualResetEvent _ready = new ManualResetEvent(false);
         private readonly Thread _thread;
         private readonly Action _requestRead;
@@ -183,10 +187,10 @@ namespace ExcelCrosshair
             try
             {
                 using (_window = new OverlayWindow())
-                using (_dispatcher = new HotkeyWindow(delegate { }, delegate { Drain(); ProcessInputSafely(); FollowSafely(); }))
+                using (_dispatcher = new HotkeyWindow(delegate { }, delegate { Drain(); ProcessWindowEventsSafely(); ProcessInputSafely(); FollowSafely(); }))
                 using (_timer = new System.Windows.Forms.Timer { Interval = 100 })
                 {
-                    _timer.Tick += delegate { ProcessInputSafely(); FollowSafely(); };
+                    _timer.Tick += delegate { ProcessWindowEventsSafely(); ProcessInputSafely(); FollowSafely(); };
                     _timer.Start(); _ready.Set();
                     Application.Run();
                     _timer.Stop();
@@ -520,61 +524,95 @@ namespace ExcelCrosshair
         }
         private void OnWindowEvent(IntPtr hook, uint kind, IntPtr window, int objectId, int childId, uint thread, uint time)
         {
-            if (window != _owner && window != _grid && objectId == 0 && childId == 0
-                && (kind == 0x800B || kind == 0x8002 || kind == 0x8003)
-                && Native.GetAncestor(window, 2) == _owner)
+            // A WinEvent can arrive while Excel is destroying its grid, or
+            // reenter a native query. Never query windows or let an exception
+            // escape this unmanaged callback. Coalesce work on our dispatcher.
+            try
             {
-                string name = Native.ClassName(window);
-                if ((name == "NUIScrollbar" || name == "XLCTL") && !_needsFrame)
+                if (_disposed != 0 || _owner == IntPtr.Zero || _dispatcher == null) return;
+                bool relevant = false;
+                lock (_eventGate)
                 {
-                    Rectangle bounds = Native.ClientBounds(_grid), worksheet = Native.WorksheetBounds(_grid);
-                    worksheet.Offset(-bounds.X, -bounds.Y);
-                    int right = 0, bottom = 0;
-                    if (_frame == null) return;
-                    foreach (Rectangle clip in _frame.PaneClips)
-                    { right = Math.Max(right, clip.Right); bottom = Math.Max(bottom, clip.Bottom); }
-                    // Moving the whole Excel window moves its children too.
-                    // That does not change the worksheet's relative edges.
-                    if (right == worksheet.Right && bottom == worksheet.Bottom) return;
-                    // A scrollbar/tab splitter changed its physical extent or
-                    // visibility. Its old clipping rectangle is no longer safe.
-                    _needsFrame = true; _window.Hide("worksheet-edges");
-                    if (_editingEnded != null) _editingEnded(); else RequestRead();
-                    PublishState();
-                    return;
+                    if (kind == 0x800E)
+                    {
+                        if (_scrollEvents.Count < 32) _scrollEvents.Add(window);
+                        relevant = true;
+                    }
+                    else if (window == _owner || window == _grid)
+                    {
+                        if (window == _grid && objectId == -8
+                            && (kind == 0x800B || (kind >= 0x8000 && kind <= 0x8003)))
+                            _caretEvent = true;
+                        else
+                        {
+                            if (kind == 0x800B && (objectId != 0 || childId != 0)) return;
+                            _events++;
+                            if (kind == 0x000A) _eventMoving = true;
+                            if (kind == 0x000B) _eventMoving = false;
+                        }
+                        relevant = true;
+                    }
+                    else if (objectId == 0 && childId == 0
+                        && (kind == 0x800B || kind == 0x8002 || kind == 0x8003))
+                    {
+                        if (_edgeEvents.Count < 32) _edgeEvents.Add(window);
+                        relevant = true;
+                    }
+                    if (relevant && (_following || _presenting)) { _followPending = true; _nestedEvents++; }
                 }
+                if (relevant) _dispatcher.RequestRefresh();
             }
-            if (kind == 0x800E)
+            catch { } // Exceptions cannot cross the WinEvent native boundary.
+        }
+        private void ProcessWindowEventsSafely()
+        {
+            if (_processingEvents || _following || _presenting) return;
+            _processingEvents = true;
+            try
             {
-                if (Native.GetAncestor(window, 2) == _owner && IsScrollHost(window)
-                    && _viewportChanged != null)
+                IntPtr[] edges, scrolls;
+                bool caret;
+                lock (_eventGate)
                 {
-                    _viewportChanged();
-                    RecheckSelection();
+                    if (_edgeEvents.Count == 0 && _scrollEvents.Count == 0 && !_caretEvent) return;
+                    edges = new IntPtr[_edgeEvents.Count]; _edgeEvents.CopyTo(edges); _edgeEvents.Clear();
+                    scrolls = new IntPtr[_scrollEvents.Count]; _scrollEvents.CopyTo(scrolls); _scrollEvents.Clear();
+                    caret = _caretEvent || scrolls.Length == 32; _caretEvent = false;
                 }
-                return;
+                if (_frame == null || _owner == IntPtr.Zero || !Native.IsWindow(_grid)) return;
+                foreach (IntPtr window in scrolls)
+                    if (Native.GetAncestor(window, 2) == _owner && IsScrollHost(window)) { caret = true; break; }
+                if (caret)
+                {
+                    _nativeActiveUntil = DateTime.UtcNow.AddMilliseconds(200);
+                    if (_viewportChanged != null) _viewportChanged();
+                }
+                if (_needsFrame) return;
+                bool checkEdges = edges.Length == 32; // Overflow still receives one complete edge check.
+                foreach (IntPtr window in edges)
+                {
+                    if (Native.GetAncestor(window, 2) != _owner) continue;
+                    string name = Native.ClassName(window);
+                    if (name == "NUIScrollbar" || name == "XLCTL") { checkEdges = true; break; }
+                }
+                if (!checkEdges) return;
+                Rectangle bounds = Native.ClientBounds(_grid), worksheet = Native.WorksheetBounds(_grid);
+                worksheet.Offset(-bounds.X, -bounds.Y);
+                int right = 0, bottom = 0;
+                foreach (Rectangle clip in _frame.PaneClips)
+                { right = Math.Max(right, clip.Right); bottom = Math.Max(bottom, clip.Bottom); }
+                if (right == worksheet.Right && bottom == worksheet.Bottom) return;
+                _needsFrame = true; _window.Hide("worksheet-edges");
+                if (_editingEnded != null) _editingEnded(); else RequestRead();
             }
-            if (window != _owner && window != _grid) return;
-            if (window == _grid && objectId == -8 && kind >= 0x8000 && kind <= 0x8003)
+            catch (Exception error)
             {
-                // Excel destroys/recreates this object when the active cell
-                // leaves/re-enters the viewport. It is still the same selection.
-                _nativeActiveUntil = DateTime.UtcNow.AddMilliseconds(200);
-                if (_viewportChanged != null) _viewportChanged();
-                RecheckSelection();
-                return;
+                _needsFrame = true;
+                _window.Hide("window-event-recovery");
+                Log.Record("[WindowFollow] Window changed during notification; waiting for a fresh frame: " + error.Message);
+                RequestRead();
             }
-            if (kind == 0x800B && objectId == -8 && window == _grid)
-            {
-                _nativeActiveUntil = DateTime.UtcNow.AddMilliseconds(200);
-                RecheckSelection();
-                return;
-            }
-            if (kind == 0x800B && (objectId != 0 || childId != 0)) return; // OBJID_WINDOW only.
-            _events++;
-            if (kind == 0x000A) _eventMoving = true;
-            if (kind == 0x000B) _eventMoving = false;
-            RecheckSelection();
+            finally { _processingEvents = false; }
         }
         private bool IsScrollHost(IntPtr window)
         {
