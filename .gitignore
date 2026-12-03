@@ -1,0 +1,45 @@
+# Generated programs and packages
+*.exe
+*.dll
+*.pdb
+*.zip
+*.7z
+*.msi
+/dist/
+/bin/
+/obj/
+/artifacts/
+
+# Local logs, settings, caches and test data
+*.log
+*.tmp
+*.bak
+*.dmp
+settings.json
+.env
+.env.*
+!.env.example
+*.xlsx
+*.xls
+*.xlsm
+*.xlsb
+*.csv
+*.tsv
+__pycache__/
+*.pyc
+.vs/
+.vscode/
+*.user
+*.suo
+Thumbs.db
+.DS_Store
+
+# Local agent/design notes and machine-specific investigation records
+/.impeccable.md
+/.codex/
+/.claude/
+/docs/*
+!/docs/images/
+/docs/images/*
+!/docs/images/settings.png
+!/docs/images/about.png
